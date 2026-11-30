@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,10 @@ use crate::VERSION;
 use crate::acp::{AcpConnection, AcpError, PROTOCOL_VERSION};
 use crate::config::{Settings, expand_tilde};
 use crate::models::{ModelInfo, SessionInfo, StartSessionRequest, TurnResult};
+use crate::openai::{
+    CanonicalMessage, ChatMessage, build_delta_prompt_blocks, build_full_prompt_blocks,
+    canonicalize_messages, matches_committed_prefix,
+};
 use crate::store::{SessionStore, SessionUpdate};
 
 const EFFORT_SUFFIXES: &[&str] = &["-xhigh", "-high", "-medium", "-low", "-max"];
@@ -152,6 +157,7 @@ fn resolve_model_and_effort(
 struct DaemonState {
     conn: Option<Arc<AcpConnection>>,
     initialized: bool,
+    generation: u64,
     available_models: Vec<ModelInfo>,
     config_options: Vec<Value>,
     session_config_options: HashMap<String, Vec<Value>>,
@@ -202,6 +208,7 @@ impl AcpDaemon {
             state: Mutex::new(DaemonState {
                 conn: None,
                 initialized: false,
+                generation: 0,
                 available_models: Vec::new(),
                 config_options: Vec::new(),
                 session_config_options: HashMap::new(),
@@ -225,6 +232,13 @@ impl AcpDaemon {
     pub fn is_alive(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.initialized && st.conn.as_ref().is_some_and(|c| c.is_alive())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub fn supports_resume(&self) -> Option<bool> {
@@ -355,6 +369,7 @@ impl AcpDaemon {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.conn = Some(conn);
         st.initialized = true;
+        st.generation = st.generation.wrapping_add(1);
         st.supports_resume = if supports_resume { Some(true) } else { None };
         st.last_activity = Instant::now();
         Ok(())
@@ -507,11 +522,23 @@ impl AcpDaemon {
     }
 }
 
+struct PooledCompletionSession {
+    session_id: String,
+    daemon_generation: u64,
+    model: Option<String>,
+    effort: Option<String>,
+    reported_model: String,
+    last_used: Instant,
+    committed_messages: Vec<CanonicalMessage>,
+    last_user_idx: usize,
+}
+
 pub struct SessionManager {
     pub settings: Settings,
     pub store: Arc<SessionStore>,
     daemons: Mutex<HashMap<(bool, bool), Arc<AcpDaemon>>>,
     completions_daemon: Mutex<Option<Arc<AcpDaemon>>>,
+    completion_pool: Mutex<Vec<PooledCompletionSession>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     externally_cancelled: Arc<Mutex<HashSet<String>>>,
     reaper_task: Mutex<Option<JoinHandle<()>>>,
@@ -527,6 +554,7 @@ impl SessionManager {
             store: Arc::new(store),
             daemons: Mutex::new(HashMap::new()),
             completions_daemon: Mutex::new(None),
+            completion_pool: Mutex::new(Vec::new()),
             locks: Mutex::new(HashMap::new()),
             externally_cancelled: Arc::new(Mutex::new(HashSet::new())),
             reaper_task: Mutex::new(None),
@@ -606,16 +634,27 @@ impl SessionManager {
             let _ = h.await;
         }
 
+        let pooled_sids: Vec<String> = {
+            let mut pool = self
+                .completion_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pool.drain(..).map(|s| s.session_id).collect()
+        };
+
         let mut daemons: Vec<Arc<AcpDaemon>> = {
             let mut guard = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain().map(|(_, d)| d).collect()
         };
-        if let Some(cd) = self
+        let completions_daemon = self
             .completions_daemon
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(cd) = completions_daemon {
+            for sid in pooled_sids {
+                cd.close_session(&sid).await;
+            }
             daemons.push(cd);
         }
         for d in daemons {
@@ -650,14 +689,108 @@ impl SessionManager {
         Ok(daemon)
     }
 
-    pub async fn complete_stateless(
+    pub fn pooled_completion_session_count(&self) -> usize {
+        self.completion_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn completions_daemon(&self) -> Option<Arc<AcpDaemon>> {
+        self.completions_daemon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn checkout_completion_session(
         &self,
-        prompt_blocks: Vec<Value>,
+        daemon_gen: u64,
         model: Option<&str>,
         effort: Option<&str>,
-        timeout_seconds: Option<u64>,
-        on_chunk: Option<mpsc::UnboundedSender<CompletionStreamEvent>>,
-    ) -> Result<StatelessCompletionResult, GatewayError> {
+        incoming: &[CanonicalMessage],
+    ) -> (Option<PooledCompletionSession>, Vec<String>) {
+        let ttl = self.settings.idle_ttl_seconds;
+        let mut pool = self
+            .completion_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut expired_to_close = Vec::new();
+        pool.retain(|entry| {
+            if entry.daemon_generation != daemon_gen {
+                return false;
+            }
+            if ttl > 0 && entry.last_used.elapsed().as_secs() >= ttl {
+                expired_to_close.push(entry.session_id.clone());
+                return false;
+            }
+            true
+        });
+
+        let best_idx = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.model.as_deref() == model
+                    && entry.effort.as_deref() == effort
+                    && matches_committed_prefix(incoming, &entry.committed_messages, entry.last_user_idx)
+            })
+            .max_by_key(|(_, entry)| (entry.committed_messages.len(), entry.last_used))
+            .map(|(idx, _)| idx);
+
+        let matched = best_idx.map(|idx| pool.remove(idx));
+        (matched, expired_to_close)
+    }
+
+    fn checkin_completion_session(&self, session: PooledCompletionSession) -> Vec<String> {
+        let max_size = self.settings.openai_session_pool_size;
+        if !self.settings.openai_session_reuse || max_size == 0 {
+            return vec![session.session_id];
+        }
+        let ttl = self.settings.idle_ttl_seconds;
+        let daemon_gen = session.daemon_generation;
+
+        let mut pool = self
+            .completion_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut to_close = Vec::new();
+        pool.retain(|entry| {
+            if entry.daemon_generation != daemon_gen {
+                return false;
+            }
+            if ttl > 0 && entry.last_used.elapsed().as_secs() >= ttl {
+                to_close.push(entry.session_id.clone());
+                return false;
+            }
+            true
+        });
+
+        pool.push(session);
+        while pool.len() > max_size {
+            if let Some(lru_idx) = pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(idx, _)| idx)
+            {
+                let evicted = pool.remove(lru_idx);
+                to_close.push(evicted.session_id);
+            } else {
+                break;
+            }
+        }
+        to_close
+    }
+
+    async fn create_completion_session(
+        &self,
+        daemon: &Arc<AcpDaemon>,
+        effective_model: Option<&str>,
+        effective_effort: Option<&str>,
+    ) -> Result<(String, String), GatewayError> {
         let cwd = self.settings.resolved_openai_cwd();
         std::fs::create_dir_all(&cwd).map_err(|e| {
             GatewayError::gateway(format!(
@@ -666,17 +799,6 @@ impl SessionManager {
             ))
         })?;
         let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-
-        let effective_model = model
-            .map(String::from)
-            .or_else(|| self.settings.default_model.clone());
-        let effective_effort = effort
-            .map(String::from)
-            .or_else(|| self.settings.default_effort.clone());
-        let effective_timeout = timeout_seconds.unwrap_or(self.settings.default_timeout_seconds);
-
-        let daemon = self.get_completions_daemon().await?;
-        let _inflight = daemon.track_inflight();
 
         let session_resp = daemon
             .call(
@@ -708,10 +830,10 @@ impl SessionManager {
 
         let (resolved_model, _resolved_effort) = match self
             .apply_config(
-                &daemon,
+                daemon,
                 &session_id,
-                effective_model.as_deref(),
-                effective_effort.as_deref(),
+                effective_model,
+                effective_effort,
                 Some(&config_options),
             )
             .await
@@ -724,6 +846,7 @@ impl SessionManager {
         };
 
         let reported_model = effective_model
+            .map(String::from)
             .or(resolved_model)
             .or_else(|| {
                 find_select_option(&config_options, "model", "model")
@@ -733,15 +856,29 @@ impl SessionManager {
             })
             .unwrap_or_default();
 
+        Ok((session_id, reported_model))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_completion_prompt(
+        &self,
+        daemon: &Arc<AcpDaemon>,
+        session_id: &str,
+        reported_model: String,
+        prompt_blocks: Vec<Value>,
+        timeout_seconds: u64,
+        on_chunk: Option<mpsc::UnboundedSender<CompletionStreamEvent>>,
+        close_on_success: bool,
+    ) -> Result<StatelessCompletionResult, (GatewayError, bool)> {
         let conn = match daemon.conn() {
             Ok(c) => c,
             Err(e) => {
-                daemon.close_session(&session_id).await;
-                return Err(e);
+                daemon.close_session(session_id).await;
+                return Err((e, false));
             }
         };
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<Value>();
-        conn.register_listener(&session_id, update_tx);
+        conn.register_listener(session_id, update_tx);
 
         struct EphemeralSessionGuard {
             armed: bool,
@@ -770,9 +907,11 @@ impl SessionManager {
             armed: true,
             conn: conn.clone(),
             daemon: daemon.clone(),
-            session_id: session_id.clone(),
+            session_id: session_id.to_string(),
         };
 
+        let emitted_any = Arc::new(AtomicBool::new(false));
+        let emitted_for_collector = emitted_any.clone();
         let daemon_for_updates = daemon.clone();
         let update_collector = tokio::spawn(async move {
             let mut content_chunks: Vec<String> = Vec::new();
@@ -798,6 +937,7 @@ impl SessionManager {
                         {
                             content_chunks.push(text.to_string());
                             if let Some(ref tx) = on_chunk {
+                                emitted_for_collector.store(true, Ordering::SeqCst);
                                 let _ = tx.send(CompletionStreamEvent::Content(text.to_string()));
                             }
                         }
@@ -808,6 +948,7 @@ impl SessionManager {
                         {
                             reasoning_chunks.push(text.to_string());
                             if let Some(ref tx) = on_chunk {
+                                emitted_for_collector.store(true, Ordering::SeqCst);
                                 let _ = tx.send(CompletionStreamEvent::Reasoning(text.to_string()));
                             }
                         }
@@ -819,8 +960,8 @@ impl SessionManager {
             (content_chunks, reasoning_chunks, usage)
         });
 
-        let timeout = if effective_timeout > 0 {
-            Some(Duration::from_secs(effective_timeout))
+        let timeout = if timeout_seconds > 0 {
+            Some(Duration::from_secs(timeout_seconds))
         } else {
             None
         };
@@ -837,7 +978,7 @@ impl SessionManager {
             .await;
 
         guard.armed = false;
-        conn.unregister_listener(&session_id);
+        conn.unregister_listener(session_id);
         drop(guard);
 
         let res = match prompt_res {
@@ -845,19 +986,23 @@ impl SessionManager {
             Err(GatewayError::TurnTimeout(msg)) => {
                 let _ = conn.notify("session/cancel", json!({ "sessionId": session_id }));
                 update_collector.abort();
-                daemon.close_session(&session_id).await;
-                return Err(GatewayError::TurnTimeout(msg));
+                let _ = update_collector.await;
+                daemon.close_session(session_id).await;
+                return Err((
+                    GatewayError::TurnTimeout(msg),
+                    emitted_any.load(Ordering::SeqCst),
+                ));
             }
             Err(err) => {
                 update_collector.abort();
-                daemon.close_session(&session_id).await;
-                return Err(err);
+                let _ = update_collector.await;
+                daemon.close_session(session_id).await;
+                return Err((err, emitted_any.load(Ordering::SeqCst)));
             }
         };
 
         let (content_chunks, reasoning_chunks, mut usage) =
             update_collector.await.unwrap_or_default();
-        daemon.close_session(&session_id).await;
 
         let stop_reason = res
             .get("stopReason")
@@ -868,6 +1013,10 @@ impl SessionManager {
             usage = Some(u.clone());
         }
 
+        if close_on_success || stop_reason == "cancelled" {
+            daemon.close_session(session_id).await;
+        }
+
         Ok(StatelessCompletionResult {
             model: reported_model,
             content: content_chunks.concat(),
@@ -875,6 +1024,190 @@ impl SessionManager {
             stop_reason,
             usage,
         })
+    }
+
+    pub(crate) async fn complete_chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        timeout_seconds: Option<u64>,
+        on_chunk: Option<mpsc::UnboundedSender<CompletionStreamEvent>>,
+    ) -> Result<StatelessCompletionResult, GatewayError> {
+        let effective_model = model
+            .map(String::from)
+            .or_else(|| self.settings.default_model.clone());
+        let effective_effort = effort
+            .map(String::from)
+            .or_else(|| self.settings.default_effort.clone());
+        let effective_timeout = timeout_seconds.unwrap_or(self.settings.default_timeout_seconds);
+        let reuse_enabled =
+            self.settings.openai_session_reuse && self.settings.openai_session_pool_size > 0;
+        let max_prompt_chars = self.settings.openai_max_prompt_chars;
+
+        let canonical_incoming = if reuse_enabled {
+            canonicalize_messages(&messages)
+        } else {
+            Vec::new()
+        };
+        let can_pool =
+            reuse_enabled && messages.last().is_some_and(|m| m.role != "assistant");
+
+        if reuse_enabled {
+            let live_daemon = self
+                .completions_daemon()
+                .filter(|d| d.is_alive());
+            if let Some(daemon) = live_daemon {
+                let daemon_gen = daemon.generation();
+                let (matched, expired) = self.checkout_completion_session(
+                    daemon_gen,
+                    effective_model.as_deref(),
+                    effective_effort.as_deref(),
+                    &canonical_incoming,
+                );
+                for sid in expired {
+                    daemon.close_session(&sid).await;
+                }
+
+                if let Some(mut pooled) = matched {
+                    let _inflight = daemon.track_inflight();
+                    let delta_start = pooled.last_user_idx + 2;
+                    let delta_blocks =
+                        build_delta_prompt_blocks(&messages[delta_start..], max_prompt_chars);
+                    tracing::debug!(
+                        session_id = %pooled.session_id,
+                        delta_messages = messages.len().saturating_sub(delta_start),
+                        "Reusing pooled OpenAI completion session"
+                    );
+                    match self
+                        .execute_completion_prompt(
+                            &daemon,
+                            &pooled.session_id,
+                            pooled.reported_model.clone(),
+                            delta_blocks,
+                            effective_timeout,
+                            on_chunk.clone(),
+                            !can_pool,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            if can_pool && res.stop_reason != "cancelled" {
+                                let mut committed = canonical_incoming;
+                                let last_user_idx = committed.len() - 1;
+                                committed.push(CanonicalMessage::assistant_reply(&res.content));
+                                pooled.committed_messages = committed;
+                                pooled.last_user_idx = last_user_idx;
+                                pooled.last_used = Instant::now();
+                                let evicted = self.checkin_completion_session(pooled);
+                                for sid in evicted {
+                                    daemon.close_session(&sid).await;
+                                }
+                            }
+                            return Ok(res);
+                        }
+                        Err((err, emitted_any)) => {
+                            if emitted_any || matches!(err, GatewayError::TurnTimeout(_)) {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                session_id = %pooled.session_id,
+                                error = %err,
+                                "Pooled OpenAI completion session failed before streaming; falling back to fresh session"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fresh full-context session (miss, reuse disabled, or pre-stream fallback)
+        let daemon = self.get_completions_daemon().await?;
+        let daemon_gen = daemon.generation();
+        let _inflight = daemon.track_inflight();
+
+        let (session_id, reported_model) = self
+            .create_completion_session(
+                &daemon,
+                effective_model.as_deref(),
+                effective_effort.as_deref(),
+            )
+            .await?;
+
+        let full_blocks = build_full_prompt_blocks(&messages, max_prompt_chars);
+        let res = self
+            .execute_completion_prompt(
+                &daemon,
+                &session_id,
+                reported_model.clone(),
+                full_blocks,
+                effective_timeout,
+                on_chunk,
+                !can_pool,
+            )
+            .await
+            .map_err(|(err, _)| err)?;
+
+        if can_pool && res.stop_reason != "cancelled" {
+            let mut committed = canonical_incoming;
+            let last_user_idx = committed.len() - 1;
+            committed.push(CanonicalMessage::assistant_reply(&res.content));
+            let evicted = self.checkin_completion_session(PooledCompletionSession {
+                session_id,
+                daemon_generation: daemon_gen,
+                model: effective_model,
+                effort: effective_effort,
+                reported_model,
+                last_used: Instant::now(),
+                committed_messages: committed,
+                last_user_idx,
+            });
+            for sid in evicted {
+                daemon.close_session(&sid).await;
+            }
+        }
+
+        Ok(res)
+    }
+
+    pub async fn complete_stateless(
+        &self,
+        prompt_blocks: Vec<Value>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        timeout_seconds: Option<u64>,
+        on_chunk: Option<mpsc::UnboundedSender<CompletionStreamEvent>>,
+    ) -> Result<StatelessCompletionResult, GatewayError> {
+        let effective_model = model
+            .map(String::from)
+            .or_else(|| self.settings.default_model.clone());
+        let effective_effort = effort
+            .map(String::from)
+            .or_else(|| self.settings.default_effort.clone());
+        let effective_timeout = timeout_seconds.unwrap_or(self.settings.default_timeout_seconds);
+
+        let daemon = self.get_completions_daemon().await?;
+        let _inflight = daemon.track_inflight();
+
+        let (session_id, reported_model) = self
+            .create_completion_session(
+                &daemon,
+                effective_model.as_deref(),
+                effective_effort.as_deref(),
+            )
+            .await?;
+
+        self.execute_completion_prompt(
+            &daemon,
+            &session_id,
+            reported_model,
+            prompt_blocks,
+            effective_timeout,
+            on_chunk,
+            true,
+        )
+        .await
+        .map_err(|(err, _)| err)
     }
 
     async fn get_daemon(&self, autonomous: bool, sandbox: bool) -> Result<Arc<AcpDaemon>, GatewayError> {
@@ -1785,12 +2118,13 @@ impl SessionManager {
 
         loop {
             tokio::time::sleep(interval).await;
-            let mut daemons: Vec<Arc<AcpDaemon>> = {
+            let mut daemons: Vec<(Arc<AcpDaemon>, bool)> = {
                 self.daemons
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .values()
                     .cloned()
+                    .map(|d| (d, false))
                     .collect()
             };
             if let Some(cd) = self
@@ -1799,15 +2133,46 @@ impl SessionManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
-                daemons.push(cd);
+                daemons.push((cd, true));
             }
 
             let now = Instant::now();
-            for daemon in daemons {
+            for (daemon, is_completions) in daemons {
                 if !daemon.is_alive() {
+                    if is_completions {
+                        self.completion_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                    }
                     continue;
                 }
                 if session_ttl > 0 {
+                    if is_completions {
+                        let daemon_gen = daemon.generation();
+                        let expired_sids: Vec<String> = {
+                            let mut pool = self
+                                .completion_pool
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let mut expired = Vec::new();
+                            pool.retain(|entry| {
+                                if entry.daemon_generation != daemon_gen {
+                                    return false;
+                                }
+                                if entry.last_used.elapsed().as_secs() >= session_ttl {
+                                    expired.push(entry.session_id.clone());
+                                    return false;
+                                }
+                                true
+                            });
+                            expired
+                        };
+                        for sid in expired_sids {
+                            daemon.close_session(&sid).await;
+                        }
+                    }
+
                     let candidates: Vec<String> = {
                         let st = daemon.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.active_sessions
@@ -1844,7 +2209,8 @@ impl SessionManager {
                 }
 
                 if daemon_ttl > 0 {
-                    let should_check = {
+                    let pool_empty = !is_completions || self.pooled_completion_session_count() == 0;
+                    let should_check = pool_empty && {
                         let st = daemon.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.active_sessions.is_empty()
                             && st.inflight == 0
@@ -1852,7 +2218,9 @@ impl SessionManager {
                     };
                     if should_check {
                         let _start_guard = daemon.start_lock.lock().await;
-                        let still_idle = {
+                        let pool_still_empty =
+                            !is_completions || self.pooled_completion_session_count() == 0;
+                        let still_idle = pool_still_empty && {
                             let st = daemon.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.initialized
                                 && st.conn.as_ref().is_some_and(|c| c.is_alive())

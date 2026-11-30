@@ -31,6 +31,9 @@ pub struct Settings {
     pub api_token: Option<String>,
     pub openai_acp_flags: Option<Vec<String>>,
     pub openai_cwd: Option<PathBuf>,
+    pub openai_session_reuse: bool,
+    pub openai_session_pool_size: usize,
+    pub openai_max_prompt_chars: usize,
 }
 
 impl Default for Settings {
@@ -61,6 +64,9 @@ impl Default for Settings {
             api_token: None,
             openai_acp_flags: None,
             openai_cwd: None,
+            openai_session_reuse: true,
+            openai_session_pool_size: 16,
+            openai_max_prompt_chars: 180_000,
         }
     }
 }
@@ -163,6 +169,18 @@ impl Settings {
             if !v.trim().is_empty() {
                 s.openai_cwd = Some(expand_tilde(Path::new(v.trim())));
             }
+        }
+        if let Some(v) = get("OPENAI_SESSION_REUSE") {
+            s.openai_session_reuse = parse_bool(v)
+                .map_err(|e| ConfigError::Invalid("openai_session_reuse".into(), e))?;
+        }
+        if let Some(v) = get("OPENAI_SESSION_POOL_SIZE") {
+            s.openai_session_pool_size = parse_non_neg_usize(v)
+                .map_err(|e| ConfigError::Invalid("openai_session_pool_size".into(), e))?;
+        }
+        if let Some(v) = get("OPENAI_MAX_PROMPT_CHARS") {
+            s.openai_max_prompt_chars = parse_non_neg_usize(v)
+                .map_err(|e| ConfigError::Invalid("openai_max_prompt_chars".into(), e))?;
         }
 
         s.validate()?;
@@ -272,6 +290,12 @@ fn parse_bool(v: &str) -> Result<bool, String> {
 fn parse_non_neg_u64(v: &str) -> Result<u64, String> {
     v.trim()
         .parse::<u64>()
+        .map_err(|e| format!("invalid non-negative integer: {e}"))
+}
+
+fn parse_non_neg_usize(v: &str) -> Result<usize, String> {
+    v.trim()
+        .parse::<usize>()
         .map_err(|e| format!("invalid non-negative integer: {e}"))
 }
 

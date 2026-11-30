@@ -187,9 +187,16 @@ while True:
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": config_options_for(sessions[sid])}}}})
     elif method == "session/prompt":
         sid = params["sessionId"]
+        if sid not in sessions:
+            send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "session not found"}}}})
+            continue
         st = sessions[sid]
         prompt = "".join(b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text")
         image_count = sum(1 for b in params.get("prompt") or [] if b.get("type") == "image")
+        if "FORCE_STALE_SESSION_ERROR" in prompt and len(st["history"]) >= 1:
+            sessions.pop(sid, None)
+            send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "session expired"}}}})
+            continue
         if prompt == "CRASH":
             sys.exit(1)
         if prompt == "SLOW":
@@ -1363,4 +1370,314 @@ async fn test_openai_compatible_models_and_chat_completions() {
     assert!(mgr.list_sessions().is_empty());
 
     mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_openai_new_config_env_vars() {
+    let defaults = Settings::from_map(&HashMap::new()).unwrap();
+    assert!(defaults.openai_session_reuse);
+    assert_eq!(defaults.openai_session_pool_size, 16);
+    assert_eq!(defaults.openai_max_prompt_chars, 180_000);
+
+    let custom = Settings::from_map(&HashMap::from([
+        ("ACP_GATEWAY_OPENAI_SESSION_REUSE".into(), "false".into()),
+        ("ACP_GATEWAY_OPENAI_SESSION_POOL_SIZE".into(), "8".into()),
+        ("ACP_GATEWAY_OPENAI_MAX_PROMPT_CHARS".into(), "0".into()),
+    ]))
+    .unwrap();
+    assert!(!custom.openai_session_reuse);
+    assert_eq!(custom.openai_session_pool_size, 8);
+    assert_eq!(custom.openai_max_prompt_chars, 0);
+
+    assert!(
+        Settings::from_map(&HashMap::from([(
+            "ACP_GATEWAY_OPENAI_SESSION_REUSE".into(),
+            "maybe".into()
+        )]))
+        .is_err()
+    );
+    assert!(
+        Settings::from_map(&HashMap::from([(
+            "ACP_GATEWAY_OPENAI_MAX_PROMPT_CHARS".into(),
+            "-5".into()
+        )]))
+        .is_err()
+    );
+    assert!(
+        Settings::from_map(&HashMap::from([(
+            "ACP_GATEWAY_OPENAI_SESSION_POOL_SIZE".into(),
+            "notanumber".into()
+        )]))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_openai_session_reuse_agent_zero_fallback_and_prompt_budget() {
+    let env = setup_fake_env();
+    let (app, mgr) = create_app(env.settings.clone());
+    mgr.start().await;
+
+    // 1. Standard OpenAI multi-turn reuse: Turn 1 -> cold start (turn=1), Turn 2 -> delta-only (turn=2)
+    let (status, _, body1) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-4-neon",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "SYS_STD_RULES"},
+                {"role": "user", "content": "turn1-msg"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body1={body1}");
+    let reply1 = serde_json::from_str::<Value>(&body1).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reply1.contains("turn=1|"), "reply1={reply1}");
+    assert!(reply1.contains("msg=[STATELESS COMPLETION MODE]"), "reply1={reply1}");
+    assert_eq!(mgr.pooled_completion_session_count(), 1);
+
+    let (status, _, body2) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-4-neon",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "SYS_STD_RULES"},
+                {"role": "user", "content": "turn1-msg"},
+                {"role": "assistant", "content": reply1},
+                {"role": "user", "content": "turn2-delta"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body2={body2}");
+    let reply2 = serde_json::from_str::<Value>(&body2).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reply2.contains("turn=2|"), "expected reused session turn=2, got: {reply2}");
+    assert!(
+        reply2.contains("|msg=<user>\nturn2-delta\n</user>|"),
+        "expected delta-only prompt without preamble/system, got: {reply2}"
+    );
+    assert_eq!(mgr.pooled_completion_session_count(), 1);
+
+    // 2. Agent Zero ephemeral-extras multi-turn (3 turns, mixing non-streaming + streaming SSE)
+    let (status, _, az_body1) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-3.8-flash",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "AGENT_ZERO_SYS"},
+                {"role": "user", "content": "tool_res_1\n\n[extras: current_datetime=2026-01-01]"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let az_r1 = serde_json::from_str::<Value>(&az_body1).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(az_r1.contains("turn=1|"));
+
+    // Turn 2: Agent Zero strips extras from user[1], trims assistant reply, appends user[3] + new extras
+    let (status, _, az_body2) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-3.8-flash",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "AGENT_ZERO_SYS"},
+                {"role": "user", "content": "tool_res_1"},
+                {"role": "assistant", "content": format!("  {}  ", az_r1)},
+                {"role": "user", "content": "tool_res_2\n\n[extras: current_datetime=2026-01-02]"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let az_r2 = serde_json::from_str::<Value>(&az_body2).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(az_r2.contains("turn=2|"), "expected Agent Zero hit turn=2, got: {az_r2}");
+    assert!(
+        az_r2.contains("|msg=<user>\ntool_res_2\n\n[extras: current_datetime=2026-01-02]\n</user>|"),
+        "expected delta-only prompt, got: {az_r2}"
+    );
+
+    // Turn 3 (streaming SSE): strips extras from user[3], appends user[5] + new extras
+    let (status, _, az_sse3) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-3.8-flash",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "AGENT_ZERO_SYS"},
+                {"role": "user", "content": "tool_res_1"},
+                {"role": "assistant", "content": format!("  {}  ", az_r1)},
+                {"role": "user", "content": "tool_res_2"},
+                {"role": "assistant", "content": az_r2},
+                {"role": "user", "content": "tool_res_3\n\n[extras: loop_guard]"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let az_r3: String = az_sse3
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(String::from))
+        .collect();
+    assert!(az_r3.contains("turn=3|"), "expected streaming hit turn=3, got: {az_r3}");
+    assert!(
+        az_r3.contains("|msg=<user>\ntool_res_3\n\n[extras: loop_guard]\n</user>|"),
+        "expected delta-only prompt, got: {az_r3}"
+    );
+
+    // 3. Changed system prompt -> miss (turn=1, fresh session)
+    let (status, _, miss_body) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-3.8-flash",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "AGENT_ZERO_SYS_CHANGED"},
+                {"role": "user", "content": "tool_res_1"},
+                {"role": "assistant", "content": format!("  {}  ", az_r1)},
+                {"role": "user", "content": "tool_res_2"},
+                {"role": "assistant", "content": az_r2},
+                {"role": "user", "content": "tool_res_3"},
+                {"role": "assistant", "content": az_r3},
+                {"role": "user", "content": "tool_res_4"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let miss_reply = serde_json::from_str::<Value>(&miss_body).unwrap()["choices"][0]["message"]
+        ["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(miss_reply.contains("turn=1|"), "expected miss turn=1, got: {miss_reply}");
+    assert!(miss_reply.contains("msg=[STATELESS COMPLETION MODE]"));
+
+    // 4. Transparent fallback when pooled session fails before streaming chunks are emitted
+    let (status, _, fb_sse) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-3.8-flash",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "AGENT_ZERO_SYS"},
+                {"role": "user", "content": "tool_res_1"},
+                {"role": "assistant", "content": format!("  {}  ", az_r1)},
+                {"role": "user", "content": "tool_res_2"},
+                {"role": "assistant", "content": az_r2},
+                {"role": "user", "content": "tool_res_3"},
+                {"role": "assistant", "content": az_r3},
+                {"role": "user", "content": "FORCE_STALE_SESSION_ERROR fallback-check"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "fb_sse={fb_sse}");
+    let fb_content: String = fb_sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(String::from))
+        .collect();
+    assert!(
+        fb_content.contains("turn=1|"),
+        "expected transparent fallback to fresh session (turn=1), got: {fb_content}"
+    );
+    assert!(fb_content.contains("AGENT_ZERO_SYS"));
+    assert!(fb_content.contains("FORCE_STALE_SESSION_ERROR fallback-check"));
+
+    mgr.shutdown().await;
+
+    // 5. Prompt character-budget middle-truncation end-to-end + reuse disabled
+    let mut budgeted = env.settings.clone();
+    budgeted.openai_max_prompt_chars = 950;
+    budgeted.openai_session_reuse = false;
+    let (app2, mgr2) = create_app(budgeted);
+    mgr2.start().await;
+
+    let (status, _, trunc_body) = send_req(
+        &app2,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-4-neon",
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "KEEP_SYS_BUDGET"},
+                {"role": "user", "content": format!("DROP_OLD_1 {}", "a".repeat(500))},
+                {"role": "assistant", "content": format!("DROP_OLD_2 {}", "b".repeat(500))},
+                {"role": "user", "content": "KEEP_NEWEST_TAIL_WARNING"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "trunc_body={trunc_body}");
+    let trunc_content = serde_json::from_str::<Value>(&trunc_body).unwrap()["choices"][0]["message"]
+        ["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(trunc_content.contains("KEEP_SYS_BUDGET"), "content={trunc_content}");
+    assert!(trunc_content.contains("KEEP_NEWEST_TAIL_WARNING"), "content={trunc_content}");
+    assert!(
+        trunc_content.contains("earlier messages omitted to stay within prompt character budget"),
+        "content={trunc_content}"
+    );
+    assert!(!trunc_content.contains("DROP_OLD_1"), "content={trunc_content}");
+    let sent_prompt = trunc_content
+        .split("|msg=")
+        .nth(1)
+        .unwrap()
+        .split("|images=")
+        .next()
+        .unwrap();
+    assert!(
+        sent_prompt.chars().count() <= 950,
+        "sent prompt exceeded budget: {}",
+        sent_prompt.chars().count()
+    );
+    assert_eq!(mgr2.pooled_completion_session_count(), 0);
+
+    mgr2.shutdown().await;
 }

@@ -79,3 +79,6 @@ curl -s http://127.0.0.1:8765/v1/chat/completions \
 | `ACP_GATEWAY_API_TOKEN` | `None` | Optional Bearer token for REST, `/v1/*`, and `/mcp` (except `/health`) |
 | `ACP_GATEWAY_OPENAI_ACP_FLAGS` | `["--include-default-customizations=false"]` (for `agy`) | Extra ACP flags for the isolated `/v1/chat/completions` daemon |
 | `ACP_GATEWAY_OPENAI_CWD` | `<db_dir>/openai-cwd` | Isolated empty working directory for `/v1/chat/completions` |
+| `ACP_GATEWAY_OPENAI_SESSION_REUSE` | `true` | Reuse idle ACP sessions across matching `/v1/chat/completions` prefixes (delta-only follow-ups) |
+| `ACP_GATEWAY_OPENAI_SESSION_POOL_SIZE` | `16` | Max idle pooled ACP sessions for `/v1/chat/completions` (`0` disables pooling) |
+| `ACP_GATEWAY_OPENAI_MAX_PROMPT_CHARS` | `180000` | Max character budget per `/v1/chat/completions` ACP prompt (middle-truncates preserving `<system>` and tail; `0` disables) |
