@@ -73,6 +73,14 @@ pub(crate) struct ContentPart {
     pub text: Option<String>,
     #[serde(default)]
     pub image_url: Option<ImageUrl>,
+    #[serde(default)]
+    pub input_audio: Option<InputAudio>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct InputAudio {
+    pub data: String,
+    pub format: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,10 +189,40 @@ fn parse_data_uri_image(url: &str) -> Option<(String, String)> {
     Some((mime.to_string(), cleaned))
 }
 
+fn parse_input_audio(audio: &InputAudio) -> Option<(String, String)> {
+    let cleaned: String = audio.data.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let raw_format = audio
+        .format
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mime = if raw_format.starts_with("audio/") && raw_format.len() > "audio/".len() {
+        raw_format
+    } else {
+        match raw_format.as_str() {
+            "wav" => "audio/wav".to_string(),
+            "mp3" => "audio/mpeg".to_string(),
+            "ogg" | "opus" => "audio/ogg".to_string(),
+            "m4a" | "mp4" => "audio/mp4".to_string(),
+            "webm" => "audio/webm".to_string(),
+            "flac" => "audio/flac".to_string(),
+            "aac" => "audio/aac".to_string(),
+            _ => return None,
+        }
+    };
+    Some((mime, cleaned))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CanonicalPart {
     Text(String),
     ImageUrl(String),
+    InputAudio { format: String, data: String },
     Other { kind: String, text: Option<String> },
 }
 
@@ -214,6 +252,14 @@ impl CanonicalMessage {
                             "image_url" | "input_image" => {
                                 if let Some(ref img) = p.image_url {
                                     parts.push(CanonicalPart::ImageUrl(img.as_str().to_string()));
+                                }
+                            }
+                            "input_audio" => {
+                                if let Some(ref audio) = p.input_audio {
+                                    parts.push(CanonicalPart::InputAudio {
+                                        format: audio.format.clone(),
+                                        data: audio.data.clone(),
+                                    });
                                 }
                             }
                             _ => {
@@ -355,7 +401,7 @@ struct RenderedMessage {
     open_tag: String,
     body: String,
     close_tag: String,
-    image_blocks: Vec<Value>,
+    media_blocks: Vec<Value>,
 }
 
 impl RenderedMessage {
@@ -387,7 +433,7 @@ impl RenderedMessage {
         open_tag.push_str(">\n");
 
         let mut body = String::new();
-        let mut image_blocks: Vec<Value> = Vec::new();
+        let mut media_blocks: Vec<Value> = Vec::new();
 
         if let Some(ref content) = msg.content {
             match content {
@@ -406,7 +452,7 @@ impl RenderedMessage {
                                 if let Some(ref img) = part.image_url {
                                     let url = img.as_str();
                                     if let Some((mime, data)) = parse_data_uri_image(url) {
-                                        image_blocks.push(json!({
+                                        media_blocks.push(json!({
                                             "type": "image",
                                             "mimeType": mime,
                                             "data": data,
@@ -416,6 +462,18 @@ impl RenderedMessage {
                                         body.push_str("\n[Image URL: ");
                                         body.push_str(url);
                                         body.push_str("]\n");
+                                    }
+                                }
+                            }
+                            "input_audio" => {
+                                if let Some(ref audio) = part.input_audio {
+                                    if let Some((mime, data)) = parse_input_audio(audio) {
+                                        media_blocks.push(json!({
+                                            "type": "audio",
+                                            "mimeType": mime,
+                                            "data": data,
+                                        }));
+                                        body.push_str("\n[Attached audio]\n");
                                     }
                                 }
                             }
@@ -444,7 +502,7 @@ impl RenderedMessage {
             open_tag,
             body,
             close_tag,
-            image_blocks,
+            media_blocks,
         }
     }
 
@@ -620,7 +678,7 @@ fn assemble_segments(
     msg_budgets: Option<&[usize]>,
 ) -> (String, Vec<Value>, usize) {
     let mut text = String::from(preamble);
-    let mut image_blocks = Vec::new();
+    let mut media_blocks = Vec::new();
     let mut total_omitted_chars = 0usize;
     let mut msg_pos = 0usize;
 
@@ -637,7 +695,7 @@ fn assemble_segments(
                 } else {
                     text.push_str(&rendered[*i].render());
                 }
-                image_blocks.extend(rendered[*i].image_blocks.iter().cloned());
+                media_blocks.extend(rendered[*i].media_blocks.iter().cloned());
                 msg_pos += 1;
             }
             PromptSegment::Marker(m) => {
@@ -646,7 +704,7 @@ fn assemble_segments(
         }
     }
 
-    (text, image_blocks, total_omitted_chars)
+    (text, media_blocks, total_omitted_chars)
 }
 
 pub(crate) fn build_prompt_blocks_with_budget(
@@ -668,13 +726,13 @@ pub(crate) fn build_prompt_blocks_with_budget(
     let original_chars = segments_char_count(preamble, &rendered, &all_segments);
 
     if max_prompt_chars == 0 || original_chars <= max_prompt_chars {
-        let (text, image_blocks, _) = assemble_segments(preamble, &rendered, &all_segments, None);
-        let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+        let (text, media_blocks, _) = assemble_segments(preamble, &rendered, &all_segments, None);
+        let mut blocks = Vec::with_capacity(1 + media_blocks.len());
         blocks.push(json!({
             "type": "text",
             "text": text.trim_end(),
         }));
-        blocks.extend(image_blocks);
+        blocks.extend(media_blocks);
         return blocks;
     }
 
@@ -699,7 +757,7 @@ pub(crate) fn build_prompt_blocks_with_budget(
     }
 
     let segments = build_segments(&rendered, &non_sys_indices, chosen_drop);
-    let (mut final_text, image_blocks, mut omitted_chars) = if fits_after_drop {
+    let (mut final_text, media_blocks, mut omitted_chars) = if fits_after_drop {
         assemble_segments(preamble, &rendered, &segments, None)
     } else {
         // Stage 2: middle-truncate oversized kept message(s) while preserving head + tail.
@@ -738,12 +796,12 @@ pub(crate) fn build_prompt_blocks_with_budget(
         "OpenAI prompt exceeded character budget; middle-truncated while preserving system and tail"
     );
 
-    let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
     blocks.push(json!({
         "type": "text",
         "text": final_text,
     }));
-    blocks.extend(image_blocks);
+    blocks.extend(media_blocks);
     blocks
 }
 
@@ -1056,6 +1114,7 @@ mod tests {
             kind: "text".into(),
             text: Some(s.into()),
             image_url: None,
+            input_audio: None,
         }
     }
 
@@ -1064,6 +1123,19 @@ mod tests {
             kind: "image_url".into(),
             text: None,
             image_url: Some(ImageUrl::Url(url.into())),
+            input_audio: None,
+        }
+    }
+
+    fn audio_part(format: &str, data: &str) -> ContentPart {
+        ContentPart {
+            kind: "input_audio".into(),
+            text: None,
+            image_url: None,
+            input_audio: Some(InputAudio {
+                data: data.into(),
+                format: format.into(),
+            }),
         }
     }
 
@@ -1306,5 +1378,96 @@ mod tests {
         // Budget 0 disables truncation
         let unlimited = build_full_prompt_blocks(&messages, 0);
         assert!(prompt_text(&unlimited).chars().count() > 4000);
+    }
+
+    #[test]
+    fn test_input_audio_emits_acp_audio_blocks_and_normalizes_formats() {
+        let cases = [
+            ("ogg", "T2dnUw==", "audio/ogg"),
+            ("opus", "T2dnUw==", "audio/ogg"),
+            ("wav", "UklGRg==", "audio/wav"),
+            ("mp3", "SUQz", "audio/mpeg"),
+            ("m4a", "AAAA", "audio/mp4"),
+            ("audio/ogg; codecs=opus", "T2dn Uw==\n", "audio/ogg"),
+            ("AUDIO/WEBM", "GkXf", "audio/webm"),
+        ];
+
+        for (format, data, expected_mime) in cases {
+            let messages = vec![parts_msg(
+                "user",
+                vec![text_part("Transcribe this"), audio_part(format, data)],
+            )];
+            let blocks = build_full_prompt_blocks(&messages, 180_000);
+            assert_eq!(blocks.len(), 2, "expected text + audio block for {format}");
+            assert!(prompt_text(&blocks).contains("[Attached audio]"));
+            assert_eq!(blocks[1]["type"], "audio");
+            assert_eq!(blocks[1]["mimeType"], expected_mime);
+            assert_eq!(
+                blocks[1]["data"],
+                data.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+            );
+        }
+
+        // Empty base64 data or unsupported formats are ignored safely
+        let invalid = vec![parts_msg(
+            "user",
+            vec![
+                text_part("Ignore invalid audio"),
+                audio_part("ogg", "   \n "),
+                audio_part("unknown_fmt", "AAAA"),
+                audio_part("audio/", "AAAA"),
+            ],
+        )];
+        let blocks = build_full_prompt_blocks(&invalid, 180_000);
+        assert_eq!(blocks.len(), 1);
+        assert!(!prompt_text(&blocks).contains("[Attached audio]"));
+    }
+
+    #[test]
+    fn test_input_audio_omitted_when_message_dropped_and_distinguished_in_prefix() {
+        let messages = vec![
+            msg("system", "SYS"),
+            parts_msg(
+                "user",
+                vec![
+                    text_part(&format!("OLD_AUDIO {}", "a".repeat(900))),
+                    audio_part("ogg", "T2dnUw=="),
+                ],
+            ),
+            msg("assistant", &"b".repeat(900)),
+            msg("user", "NEWEST_MSG"),
+        ];
+        let blocks = build_full_prompt_blocks(&messages, 900);
+        assert!(prompt_text(&blocks).contains("NEWEST_MSG"));
+        assert!(!prompt_text(&blocks).contains("OLD_AUDIO"));
+        // Dropped message's audio block must also be omitted
+        assert_eq!(blocks.len(), 1);
+
+        // Session reuse prefix matching distinguishes different audio payloads
+        let turn1 = vec![parts_msg("user", vec![audio_part("ogg", "AAAA")])];
+        let mut committed = canonicalize_messages(&turn1);
+        committed.push(CanonicalMessage::assistant_reply("Done"));
+
+        let turn2_same = vec![
+            parts_msg("user", vec![audio_part("ogg", "AAAA")]),
+            msg("assistant", "Done"),
+            msg("user", "Next"),
+        ];
+        assert!(matches_committed_prefix(
+            &canonicalize_messages(&turn2_same),
+            &committed,
+            0
+        ));
+
+        let turn2_diff = vec![
+            parts_msg("user", vec![audio_part("ogg", "BBBB")]),
+            msg("assistant", "Done"),
+            msg("user", "Next"),
+        ];
+        assert!(!matches_committed_prefix(
+            &canonicalize_messages(&turn2_diff),
+            &committed,
+            0
+        ));
     }
 }
