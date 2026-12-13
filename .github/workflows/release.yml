@@ -1,0 +1,82 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BINARY_NAME: acp-gateway
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage release artifacts
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          mkdir -p dist
+          cp "target/release/${BINARY_NAME}" "dist/${BINARY_NAME}"
+          (cd dist && sha256sum "${BINARY_NAME}" > SHA256SUMS)
+
+      - name: Upload release artifacts
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-release
+          path: dist/
+          retention-days: 1
+
+  release:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-release
+          path: dist
+
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "dist/${BINARY_NAME}" dist/SHA256SUMS --clobber
+            gh release edit latest --target "${GITHUB_SHA}" --notes "Automated build from \`main\` (${GITHUB_SHA})."
+          else
+            gh release create latest "dist/${BINARY_NAME}" dist/SHA256SUMS \
+              --target "${GITHUB_SHA}" \
+              --title "Latest (main)" \
+              --notes "Automated build from \`main\` (${GITHUB_SHA})."
+          fi
