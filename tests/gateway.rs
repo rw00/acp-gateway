@@ -1681,3 +1681,41 @@ async fn test_openai_session_reuse_agent_zero_fallback_and_prompt_budget() {
 
     mgr2.shutdown().await;
 }
+
+#[tokio::test]
+async fn chat_completions_body_limit_allows_multimodal_payloads_and_rejects_oversized() {
+    let env = setup_fake_env();
+    let (app, mgr) = create_app(env.settings);
+    mgr.start().await;
+
+    // >2 MiB payload (exceeds Axum's 2 MiB default, e.g. base64-encoded vision images)
+    // must be accepted rather than rejected with 413 Payload Too Large.
+    let large_text = "x".repeat(2_500_000);
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        vec![],
+        Some(json!({
+            "model": "gemini-4-neon",
+            "stream": false,
+            "messages": [{"role": "user", "content": large_text}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "expected >2 MiB body to succeed, got body={body}");
+
+    // >50 MiB payload must still be rejected with 413 Payload Too Large.
+    let oversized = vec![b'a'; 50 * 1024 * 1024 + 1024];
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/json")
+        .body(Body::from(oversized))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    mgr.shutdown().await;
+}

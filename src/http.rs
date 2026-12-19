@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +30,9 @@ const LOCAL_HOSTS: &[&str] = &[
     "testserver",
 ];
 const SSE_KEEPALIVE_SECONDS: u64 = 15;
+// Accommodate multimodal /v1/chat/completions payloads containing base64 images
+// (Axum's default 2 MiB limit rejects even a single ~1.5 MiB PNG once base64-encoded).
+const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -78,6 +81,7 @@ pub fn create_app(settings: Settings) -> (Router, Arc<SessionManager>) {
 
     let router = rest_router
         .merge(mcp_router)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             app_state,
             security_middleware,
